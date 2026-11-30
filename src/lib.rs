@@ -44,11 +44,13 @@ pub type MacAddress = [u8; 6];
 /// master (like `ENET_QOS`) can access OCRAM through the `FlexRAM` controller.
 /// The figure reveals that the bus is an AXI64.
 #[repr(align(8))]
-struct Buffer<const N: usize>(UnsafeCell<[u8; N]>);
+pub struct Buffer<const N: usize>(UnsafeCell<[u8; N]>);
 
 impl<const N: usize> Buffer<N> {
     /// Allocate a buffer filled with zeros.
-    const fn new() -> Self {
+    #[must_use]
+    #[expect(clippy::new_without_default, reason = "Make it const and I will")]
+    pub const fn new() -> Self {
         Self(UnsafeCell::new([0; N]))
     }
 }
@@ -76,12 +78,13 @@ type Descriptor = [AtomicU32; 4];
 /// An aligned storage for descriptors.
 ///
 /// Alignment due to the same requirements documented on
-/// [`Buffer`].
+/// [`Buffer`]. Use [`zero_descriptor_list`] to allocate.
 #[repr(align(8))]
-struct DescriptorList<const N: usize>([Descriptor; N]);
+pub struct DescriptorList<const N: usize>([Descriptor; N]);
 
 /// Produce, at compile time, a list of descriptors.
-const fn zero_descriptor_list<const N: usize>() -> DescriptorList<N> {
+#[must_use]
+pub const fn zero_descriptor_list<const N: usize>() -> DescriptorList<N> {
     /// Atomic32 isn't copy-able, so we need another way
     /// to initialize the array arguments.
     #[expect(clippy::declare_interior_mutable_const, reason = "See above comment")]
@@ -185,12 +188,8 @@ impl<const N: usize> Ring<N> {
     }
 
     /// Convert the ring into its references.
-    fn take_ring_ref(&'static mut self) -> RingRef {
-        RingRef {
-            descriptors: &mut self.descriptors.0,
-            buffers: &mut self.buffers,
-            index: Cell::new(0),
-        }
+    pub fn take_ring_ref(&'static mut self) -> RingRef {
+        RingRef::with_max_size_buffers(&mut self.buffers, &mut self.descriptors)
     }
 }
 
@@ -200,12 +199,14 @@ impl<const N: usize> Default for Ring<N> {
     }
 }
 
-/// Internal abstraction for managing descriptors and buffers.
+/// A reference to descriptors and buffers.
 ///
 /// Used for both the RX and TX pathways. The interpretation
-/// depends on the operation. This also simplifies type signatures for
-/// user code.
-struct RingRef {
+/// depends on the operation.
+///
+/// Unlike [`Ring`], this gives you control of the descriptor and buffer
+/// allocations. However, you must still pair a buffer with a descriptor.
+pub struct RingRef {
     /// The descriptor list.
     ///
     /// It's important that this is allocated contiguously, because
@@ -219,6 +220,23 @@ struct RingRef {
 }
 
 impl RingRef {
+    /// Create a ring reference using buffers that support
+    /// the maximum buffer size.
+    #[must_use]
+    pub const fn with_max_size_buffers<const N: usize>(
+        buffers: &'static mut [Buffer<MAX_BUFFER_SIZE>; N],
+        descriptors: &'static mut DescriptorList<N>,
+    ) -> Self {
+        const {
+            assert!(N >= 4, "enet_qos::RingRef requires at least 4 descriptors");
+        }
+        Self {
+            buffers,
+            descriptors: &mut descriptors.0,
+            index: Cell::new(0),
+        }
+    }
+
     /// Return the address to the list's starting descriptor.
     fn start_address(&self) -> u32 {
         let desc: *const Descriptor = self.descriptors.as_ptr();
@@ -620,7 +638,21 @@ impl EnetQos {
         // in Rust.
         let tx_ring = tx_ring.take_ring_ref();
         let rx_ring = rx_ring.take_ring_ref();
+        Self::with_ring_refs(enet_qos, tx_ring, rx_ring, bus_clk_root_hz, mac_address)
+    }
 
+    /// Construct a driver with ring references, allowing separation
+    /// of the descriptor and the buffer memory.
+    ///
+    /// See [`new`](Self::new) for more information.
+    #[must_use]
+    pub fn with_ring_refs(
+        enet_qos: ral::enet_qos::Instance<{ ral::SOLE_INSTANCE }>,
+        tx_ring: RingRef,
+        rx_ring: RingRef,
+        bus_clk_root_hz: u32,
+        mac_address: &MacAddress,
+    ) -> Self {
         initialize_dma_controller(&enet_qos, &tx_ring, &rx_ring);
         initialize_mtl(&enet_qos);
         initialize_mac(&enet_qos, *mac_address);
